@@ -302,7 +302,7 @@ fn subclass_reduce<'py>(
             pyo3::types::PyTuple::new(py, [attributes, slots.into_any()])?.into_any()
         }
     };
-    let newobj = py.import("copyreg")?.getattr("__newobj__")?;
+    let newobj = crate::reduce::newobj(py)?;
     Ok((newobj, (obj.get_type(),), state, py.None(), py.None())
         .into_pyobject(py)?
         .into_any()
@@ -582,9 +582,46 @@ fn assign_parameters<'py>(
 ) -> PyResult<()> {
     let py = obj.py();
     for (name, value) in entries {
-        obj.setattr(pyo3::types::PyString::intern(py, name), value)?;
+        obj.setattr(parameter_name(py, name), value)?;
     }
     Ok(())
+}
+
+/// The interned str of the parameter name `name`, which `setattr` keys the `__dict__` by: of the
+/// names of the parameters of the type classes, the str kept once, so that an assignment makes no
+/// new str and looks up no table of interned strs (`PyString::intern` does both at each call).
+fn parameter_name<'py>(py: Python<'py>, name: &str) -> Bound<'py, pyo3::types::PyString> {
+    macro_rules! kept {
+        ($($known:literal),* $(,)?) => {
+            match name {
+                $($known => pyo3::intern!(py, $known).clone(),)*
+                _ => pyo3::types::PyString::intern(py, name),
+            }
+        };
+    }
+    kept!(
+        "name",
+        "dataType",
+        "nullable",
+        "metadata",
+        "elementType",
+        "containsNull",
+        "keyType",
+        "valueType",
+        "valueContainsNull",
+        "fields",
+        "names",
+        "precision",
+        "scale",
+        "hasPrecisionInfo",
+        "collation",
+        "length",
+        "startField",
+        "endField",
+        "srid",
+        "_crs",
+        "_alg",
+    )
 }
 
 /// The parameters of a type of parameters, their names and values in the order of PySpark's
@@ -936,20 +973,27 @@ fn type_reduce_ex<'py>(obj: &Bound<'py, PyAny>, protocol: i32) -> PyResult<Bound
     let py = obj.py();
     let cls = obj.get_type();
     let natives = type_class_hierarchy(py);
+    // The first native class of the MRO: of a type of a native class itself, the class, whose
+    // `__reduce__` and `__getstate__` are its own.
+    let own = natives.iter().any(|known| cls.is(known));
     let mut native = py.get_type::<PyDataType>();
-    for class in cls.mro().iter() {
-        let class = class.cast_into::<pyo3::types::PyType>()?;
-        if natives.iter().any(|known| class.is(known)) {
-            native = class;
-            break;
+    if own {
+        native = cls.clone();
+    } else {
+        for class in cls.mro().iter() {
+            let class = class.cast_into::<pyo3::types::PyType>()?;
+            if natives.iter().any(|known| class.is(known)) {
+                native = class;
+                break;
+            }
         }
     }
     let reduce = pyo3::intern!(py, "__reduce__");
-    if !cls.getattr(reduce)?.is(native.getattr(reduce)?) {
+    if !own && !cls.getattr(reduce)?.is(native.getattr(reduce)?) {
         return obj.call_method0(reduce);
     }
     let getstate = pyo3::intern!(py, "__getstate__");
-    if protocol < 2 && cls.getattr(getstate)?.is(native.getattr(getstate)?) {
+    if protocol < 2 && (own || cls.getattr(getstate)?.is(native.getattr(getstate)?)) {
         let slots = obj.getattr_opt(pyo3::intern!(py, "__slots__"))?;
         if slots.map(|slots| slots.is_truthy()).transpose()? == Some(true) {
             return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -961,7 +1005,7 @@ fn type_reduce_ex<'py>(obj: &Bound<'py, PyAny>, protocol: i32) -> PyResult<Bound
         return obj.call_method0(reduce);
     }
     // As `object.__reduce_ex__` gives it, of five items, of no list or dict items.
-    let newobj = py.import("copyreg")?.getattr("__newobj__")?;
+    let newobj = crate::reduce::newobj(py)?;
     let args = pyo3::types::PyTuple::new(py, [cls.into_any()])?.into_any();
     let state = obj.call_method0(getstate)?;
     let none = py.None().into_bound(py);
@@ -2269,11 +2313,99 @@ fn type_json_text(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 /// [`type_json_text`] of one level.
 fn type_json_text_level(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     let py = obj.py();
+    // Of a type whose JSON is the core's (see `json_is_core`), the core's text of one lowering,
+    // of no JSON value of its objects. A walk or a lowering that fails takes the walks below,
+    // which raise its error or write the JSON of the objects.
+    let core = match json_is_core(py, obj) {
+        Ok(core) => core,
+        Err(error) if !is_exception(py, &error) => return Err(error),
+        Err(_) => false,
+    };
+    if core && !json_reads_otherwise(obj)? {
+        match py_to_data_type(obj) {
+            Ok(data_type) => return Ok(data_type.json()),
+            Err(error) if !is_exception(py, &error) => return Err(error),
+            Err(_) => {}
+        }
+    }
     let (json, other) = type_json_value(py, obj)?;
     if !other {
         return Ok(py_to_data_type(obj)?.json());
     }
     json_dumps(py, &json)
+}
+
+/// Whether the JSON value of the type object `obj` is the core's of its lowering, as
+/// `type_json_value` makes it, of no flag, name or type that `keep_flags_in_json` writes of its
+/// object: of the native classes at each level, of no Python subclass (see `is_subclass_object`),
+/// of a struct of a list of `StructField`s, of fields of a str name, a bool `nullable` and an empty
+/// metadata dict, of arrays and maps of bool flags, and of a type of a core type at each place of
+/// a type, not a `StructField`, nor a type of its class only or a `UserDefinedType`. One walk of
+/// the objects; false of any other, whose JSON the walks of `type_json_value` write.
+fn json_is_core(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    // A level of a type of many levels, on a stack with room.
+    type_level(py, || json_is_core_level(py, obj))
+}
+
+/// [`json_is_core`] of one level.
+fn json_is_core_level(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    use pyo3::intern;
+    if is_subclass_object(obj) {
+        return Ok(false);
+    }
+    // Of a type at the place of a type: of a core type, of the class of its kind.
+    let of_a_core_type = |child: &Bound<'_, PyAny>| {
+        child
+            .cast::<PyDataType>()
+            .is_ok_and(|data_type| data_type.borrow().inner.is_some())
+            && !child.is_instance_of::<PyStructField>()
+            && !is_subclass_object(child)
+    };
+    let child_is_core = |child: Bound<'_, PyAny>| -> PyResult<bool> {
+        Ok(of_a_core_type(&child) && json_is_core(py, &child)?)
+    };
+    let flag_is_bool = |name: &Bound<'_, pyo3::types::PyString>| -> PyResult<bool> {
+        Ok(is_bool_flag(&parameter(obj, name)?))
+    };
+    if obj.is_instance_of::<PyStructType>() {
+        let fields = struct_fields(obj)?;
+        let Ok(fields) = fields.cast_exact::<PyList>() else {
+            return Ok(false);
+        };
+        let mut index = 0;
+        while index < fields.len() {
+            let item = fields.get_item(index)?;
+            index += 1;
+            if !item.is_instance_of::<PyStructField>()
+                || is_subclass_object(&item)
+                || !json_is_core(py, &item)?
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if obj.is_instance_of::<PyStructField>() {
+        let name = parameter(obj, intern!(py, "name"))?;
+        let metadata = parameter(obj, intern!(py, "metadata"))?;
+        let empty = metadata
+            .cast::<pyo3::types::PyDict>()
+            .is_ok_and(|dict| dict.is_empty());
+        return Ok(name.is_instance_of::<pyo3::types::PyString>()
+            && empty
+            && flag_is_bool(intern!(py, "nullable"))?
+            && child_is_core(parameter(obj, intern!(py, "dataType"))?)?);
+    }
+    if obj.is_instance_of::<PyArrayType>() {
+        return Ok(flag_is_bool(intern!(py, "containsNull"))?
+            && child_is_core(parameter(obj, intern!(py, "elementType"))?)?);
+    }
+    if obj.is_instance_of::<PyMapType>() {
+        return Ok(flag_is_bool(intern!(py, "valueContainsNull"))?
+            && child_is_core(parameter(obj, intern!(py, "keyType"))?)?
+            && child_is_core(parameter(obj, intern!(py, "valueType"))?)?);
+    }
+    Ok(of_a_core_type(obj))
 }
 
 /// `json.dumps` of the JSON value `json`, with the separators and sorted keys of `json()`.
@@ -3418,7 +3550,7 @@ impl PyDataType {
             } else {
                 py.None().into_bound(py)
             };
-            let newobj = py.import("copyreg")?.getattr("__newobj__")?;
+            let newobj = crate::reduce::newobj(py)?;
             return Ok((newobj, (slf.get_type(),), state, py.None(), py.None())
                 .into_pyobject(py)?
                 .into_any()
@@ -6075,10 +6207,11 @@ impl PyStructType {
             // As PySpark's: a name takes a data type, of which a str is the JSON value of one. A
             // name without one is an error, but any other field is a `StructField` of the None.
             let type_object = match data_type {
-                Some(data_type) if data_type.is_instance_of::<pyo3::types::PyString>() => py
-                    .import("pyspark.sql.types")?
-                    .getattr("_parse_datatype_json_value")?
-                    .call1((data_type,))?,
+                // Of the global of the module, as PySpark's method reads it, of no import.
+                Some(data_type) if data_type.is_instance_of::<pyo3::types::PyString>() => {
+                    types_module_global(py, pyo3::intern!(py, "_parse_datatype_json_value"))?
+                        .call1((data_type,))?
+                }
                 Some(data_type) => data_type.clone(),
                 None if field.is_instance_of::<pyo3::types::PyString>() => {
                     return Err(crate::column::raise_pyspark(
@@ -7900,9 +8033,11 @@ fn child_simple_string_level(py: Python<'_>, object: &Bound<'_, PyAny>) -> PyRes
 }
 
 /// As PySpark's constructors of an array, a map and a field, `assert isinstance(obj, DataType)`,
-/// of its message, of the parameter `name`.
+/// of its message, of the parameter `name`: of the global `DataType` of the module, as the
+/// function of PySpark's reads it at each call, of no import of the module.
 fn assert_data_type(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
-    let data_type_class = obj.py().import("pyspark.sql.types")?.getattr("DataType")?;
+    let py = obj.py();
+    let data_type_class = types_module_global(py, pyo3::intern!(py, "DataType"))?;
     if !obj.is_instance(&data_type_class)? {
         return Err(pyo3::exceptions::PyAssertionError::new_err(format!(
             "{name} {} should be an instance of {}",
@@ -8945,4 +9080,139 @@ fn lower_type_level(obj: &Bound<'_, PyAny>, metadata: MetadataOf) -> PyResult<Da
     Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
         "expected a DataType or a DDL type string",
     ))
+}
+
+#[cfg(test)]
+mod json_is_core_tests {
+    use super::*;
+    use pyo3::types::{PyBool, PyDict, PyString};
+
+    fn long(py: Python<'_>) -> Bound<'_, PyAny> {
+        Bound::new(
+            py,
+            init_chain!(
+                DataType::Long,
+                PyLongType,
+                [PyAtomicType, PyNumericType, PyIntegralType]
+            ),
+        )
+        .unwrap()
+        .into_any()
+    }
+
+    fn array<'py>(
+        element: Bound<'py, PyAny>,
+        contains_null: Bound<'py, PyAny>,
+    ) -> Bound<'py, PyAny> {
+        let py = element.py();
+        let array = Bound::new(py, init_chain!(array_kind(), PyArrayType, [], value))
+            .unwrap()
+            .into_any();
+        assign_parameters(
+            &array,
+            &[("elementType", element), ("containsNull", contains_null)],
+        )
+        .unwrap();
+        array
+    }
+
+    fn field<'py>(
+        data_type: Bound<'py, PyAny>,
+        nullable: Bound<'py, PyAny>,
+        metadata: Bound<'py, PyAny>,
+    ) -> Bound<'py, PyAny> {
+        let py = data_type.py();
+        let field = Bound::new(py, field_base()).unwrap().into_any();
+        let name = PyString::new(py, "a").into_any();
+        assign_parameters(
+            &field,
+            &[
+                ("name", name),
+                ("dataType", data_type),
+                ("nullable", nullable),
+                ("metadata", metadata),
+            ],
+        )
+        .unwrap();
+        field
+    }
+
+    fn structure<'py>(fields: Vec<Bound<'py, PyAny>>) -> Bound<'py, PyAny> {
+        let py = fields[0].py();
+        let structure = Bound::new(py, init_chain!(struct_kind(), PyStructType, [], value))
+            .unwrap()
+            .into_any();
+        init_struct(
+            &structure,
+            Some(PyList::new(py, fields).unwrap().into_any()),
+        )
+        .unwrap();
+        structure
+    }
+
+    #[test]
+    fn the_json_of_types_of_bool_flags_str_names_and_empty_metadata_is_the_cores() {
+        Python::initialize();
+        Python::attach(|py| {
+            let yes = PyBool::new(py, true).to_owned().into_any();
+            let one = 1i64.into_pyobject(py).unwrap().into_any();
+            let empty = || PyDict::new(py).into_any();
+            let metadata = PyDict::new(py);
+            metadata.set_item("k", 1).unwrap();
+            assert!(json_is_core(py, &long(py)).unwrap());
+            let plain = array(long(py), yes.clone());
+            assert!(json_is_core(py, &plain).unwrap());
+            assert_eq!(
+                type_json_text(&plain).unwrap(),
+                r#"{"containsNull":true,"elementType":"long","type":"array"}"#
+            );
+            let flat = structure(vec![field(long(py), yes.clone(), empty())]);
+            assert!(json_is_core(py, &flat).unwrap());
+            assert_eq!(
+                type_json_text(&flat).unwrap(),
+                r#"{"fields":[{"metadata":{},"name":"a","nullable":true,"type":"long"}],"type":"struct"}"#
+            );
+            // A flag that is not a bool, metadata, a field at the place of a type and a value that
+            // is not a type are written of their objects.
+            assert!(!json_is_core(py, &array(long(py), one.clone())).unwrap());
+            let with_metadata = structure(vec![field(long(py), yes.clone(), metadata.into_any())]);
+            assert!(!json_is_core(py, &with_metadata).unwrap());
+            let of_int_flag = structure(vec![field(long(py), one.clone(), empty())]);
+            assert!(!json_is_core(py, &of_int_flag).unwrap());
+            let of_field = array(field(long(py), yes.clone(), empty()), yes.clone());
+            assert!(!json_is_core(py, &of_field).unwrap());
+            assert!(!json_is_core(py, &one).unwrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod parameter_name_tests {
+    use super::parameter_name;
+    use pyo3::prelude::*;
+
+    #[test]
+    fn the_names_of_the_parameters_are_interned_strs_kept_once() {
+        Python::initialize();
+        Python::attach(|py| {
+            for name in [
+                "name",
+                "dataType",
+                "elementType",
+                "precision",
+                "_alg",
+                "fields",
+            ] {
+                let first = parameter_name(py, name);
+                assert_eq!(first.to_cow().unwrap(), name);
+                // The same str at each call, the one that the interpreter interns.
+                assert!(first.is(parameter_name(py, name)));
+                assert!(first.is(pyo3::types::PyString::intern(py, name)));
+            }
+            // A name of no parameter of the type classes is interned too.
+            let other = parameter_name(py, "a name of none of them");
+            assert_eq!(other.to_cow().unwrap(), "a name of none of them");
+            assert!(other.is(pyo3::types::PyString::intern(py, "a name of none of them")));
+        });
+    }
 }
