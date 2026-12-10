@@ -95,6 +95,72 @@ def test_json_type_values_that_are_not_strings_raise_the_type_error_of_pyspark(v
     assert str(error.value) == message
 
 
+def test_json_type_names_parse_as_the_core_parses_their_json():
+    # Each name of a type parses as the core parses its JSON text, at every call: one object each
+    # time of a singleton type, which the parse of the name keeps, and a new object each time of
+    # a type of parameters, of its `__dict__`. A str of a subclass of the name parses as its text.
+    from pyspark._pyspark import parse_datatype_json
+
+    class Name(str):
+        pass
+
+    for name in sorted(T._MAPPABLE_TYPE_NAMES):
+        native = parse_datatype_json(json.dumps(name))
+        first, second = T._parse_datatype_json_value(name), T._parse_datatype_json_value(name)
+        assert type(first) is type(native) and vars(first) == vars(native), name
+        assert (first is second) == (native is parse_datatype_json(json.dumps(name))), name
+        assert first == second == native, name
+        assert T._parse_datatype_json_value(Name(name)) == native, name
+    assert T._parse_datatype_json_value("long") is T.LongType()
+    assert T._parse_datatype_json_value("string") is not T._parse_datatype_json_value("string")
+    # Of a field's collations, a string of its collation, as before.
+    t = T.StructType([T.StructField("s", T.StringType("UTF8_LCASE"))])
+    assert T.StructType.fromJson(json.loads(t.json())) == t
+
+
+def _nested_type(depth):
+    """A type of `depth` levels of structs, arrays and maps in turn, over a long."""
+    t = T.LongType()
+    for i in range(depth):
+        if i % 3 == 0:
+            t = T.StructType([T.StructField(f"f{i}", t), T.StructField(f"g{i}", T.StringType())])
+        elif i % 3 == 1:
+            t = T.ArrayType(t)
+        else:
+            t = T.MapType(T.StringType(), t)
+    return T.StructType([T.StructField("root", t)])
+
+
+def test_json_of_types_is_the_json_dumps_of_their_json_value_as_pysparks():
+    # PySpark's `json()` is `json.dumps(self.jsonValue(), separators=(",", ":"),
+    # sort_keys=True)`: so is the drop-in's, of the types of bool flags, str names and empty
+    # metadata, which the core writes, and of the types whose JSON is of their objects: a flag
+    # that is not a bool, metadata, a field as a type and a type of a Python subclass.
+    class MyLong(T.LongType):
+        pass
+
+    kinds = [T.LongType(), T.StringType(), T.DoubleType(), T.DecimalType(10, 2)]
+    wide = T.StructType([T.StructField(f"c{i}", kinds[i % 4], i % 2 == 0) for i in range(64)])
+    made = [
+        wide,
+        _nested_type(32),
+        T.ArrayType(T.MapType(T.StringType("UTF8_LCASE"), T.TimestampType(), False)),
+        T.MapType(T.StringType(), T.ArrayType(T.LongType(), 1)),
+        T.StructType([T.StructField("a", T.LongType(), 0)]),
+        T.StructType([T.StructField("a", T.LongType(), True, {"k": [1, 2]})]),
+        T.StructType([T.StructField("a", T.ArrayType(T.StructField("b", T.LongType())))]),
+        T.StructType([T.StructField("a", MyLong())]),
+        T.ArrayType(T.DataType()),
+    ]
+    for t in made:
+        expected = json.dumps(t.jsonValue(), separators=(",", ":"), sort_keys=True)
+        assert t.json() == expected, repr(t)
+    for t in made[:4]:
+        assert T._parse_datatype_json_string(t.json()) == t
+    assert _nested_type(32).json() == _nested_type(32).json()
+    assert len(_nested_type(64).json()) > len(_nested_type(32).json())
+
+
 # Official PySpark 4.3.0's pickles of its types, at the protocols 0 to 5, with its repr, JSON,
 # simpleString and attributes of each type, of scripts/capture_type_pickles_golden.py.
 PYSPARK_PICKLES = json.loads(
@@ -171,6 +237,29 @@ def test_types_that_pyspark_pickled_below_protocol_2_do_not_load(protocol):
     message = r"^object\.__new__\(NullType\) is not safe, use NullType\.__new__\(\)$"
     with pytest.raises(TypeError, match=message):
         _pysparks_pickle("pickles", protocol)
+
+
+def test_json_type_texts_parse_to_the_types_of_their_values_at_each_call():
+    # `_parse_datatype_json_string`, of which a singleton type pickles (`LongType()` as
+    # `_parse_datatype_json_string('"long"')`), gives the type of the JSON value of its text at
+    # each call: the one object of a singleton type, and a new one of a type of parameters.
+    for name in sorted(T._MAPPABLE_TYPE_NAMES):
+        text = json.dumps(name)
+        first, second = T._parse_datatype_json_string(text), T._parse_datatype_json_string(text)
+        native = T._parse_datatype_json_value(name)
+        assert first == second == native, name
+        assert type(first) is type(native) and vars(first) == vars(native), name
+        assert (first is second) == (native is T._parse_datatype_json_value(name)), name
+    assert T._parse_datatype_json_string(' "long" ') is T.LongType()
+    assert T._parse_datatype_json_string('"string"') is not T._parse_datatype_json_string('"string"')
+    assert T._parse_datatype_json_string('"decimal(10,2)"') == T.DecimalType(10, 2)
+    assert T.LongType().__reduce__() == (T._parse_datatype_json_string, ('"long"',))
+    assert pickle.loads(pickle.dumps(T.LongType())) is T.LongType()
+    nested = T.StructType([T.StructField("a", T.ArrayType(T.LongType()))])
+    assert T._parse_datatype_json_string(nested.json()) == nested
+    assert T._parse_datatype_json_string(nested.json()) is not T._parse_datatype_json_string(
+        nested.json()
+    )
 
 
 @pytest.mark.parametrize("protocol", [2, 3, 4, 5])
@@ -347,6 +436,50 @@ def test_calendar_interval_type_pickles_of_its_json_name():
     t = T.CalendarIntervalType()
     assert t.__reduce__()[1] == ('"interval"',)
     assert pickle.loads(pickle.dumps(t)) == t
+
+
+class _SlottedField(T.StructField):
+    """A Python subclass of a field of `__slots__`, which pickles by its module's name."""
+
+    __slots__ = ("tag",)
+
+
+def test_schemas_reduce_as_pysparks_plain_objects_of_copyreg_at_each_call(monkeypatch):
+    # As `object.__reduce_ex__` of PySpark's plain classes, of `copyreg.__newobj__` as the module
+    # holds it at each call, the class and the `__dict__`: of a field, an array, a map, a struct
+    # and a type of parameters, of their own classes and of Python subclasses, of the slots that
+    # are set of a subclass of `__slots__`, whose names `copyreg._slotnames` keeps in the class.
+    Slotted = _SlottedField
+    slotted = Slotted("s", T.LongType())
+    slotted.tag = 7
+    assert "__slotnames__" not in vars(Slotted)
+    for t in [
+        T.StructField("a", T.LongType()),
+        T.ArrayType(T.LongType()),
+        T.MapType(T.StringType(), T.LongType()),
+        T.StructType([T.StructField("a", T.LongType())]),
+        T.DecimalType(12, 3),
+        slotted,
+    ]:
+        for protocol in (2, 4, 5):
+            reduced = t.__reduce_ex__(protocol)
+            assert reduced[:2] == (copyreg.__newobj__, (type(t),)), t
+            assert reduced[3:] == (None, None), t
+            copied = pickle.loads(pickle.dumps(t, protocol))
+            assert type(copied) is type(t) and vars(copied) == vars(t) and copied == t
+    assert slotted.__reduce_ex__(4)[2] == (vars(slotted), {"tag": 7})
+    assert vars(Slotted)["__slotnames__"] == ["tag"]
+    assert slotted.__reduce_ex__(4)[2] == (vars(slotted), {"tag": 7})
+    assert pickle.loads(pickle.dumps(slotted)).tag == 7
+
+    # A function of the name of copyreg's, of which pickle writes the NEWOBJ of the class.
+    def __newobj__(cls, *args):
+        return cls.__new__(cls, *args)
+
+    monkeypatch.setattr(copyreg, "__newobj__", __newobj__)
+    assert T.StructField("a", T.LongType()).__reduce_ex__(4)[0] is __newobj__
+    wide = T.StructType([T.StructField(f"c{i}", T.LongType()) for i in range(64)])
+    assert pickle.loads(pickle.dumps(wide)) == wide
 
 
 # Of a parameter that is set: the type, the parameter and its value, official PySpark's repr and
@@ -564,6 +697,40 @@ def test_the_abstract_types_are_equal_of_their_classes_and_attributes_as_pyspark
     tagged.tag = other.tag = "x"
     assert tagged == other and tagged != T.AtomicType()
     assert hash(tagged) == hash(T.AtomicType())
+
+
+def test_fields_and_structs_are_equal_of_their_dicts_as_pysparks():
+    # As PySpark's `isinstance(other, self.__class__) and self.__dict__ == other.__dict__`: of the
+    # entries as the fields hold them now, of the attributes that a user set, of a field whose
+    # `__init__` never ran, of Python subclasses, which are equal to the fields of their classes
+    # only, in either order, and of a struct of many fields, of their names, types, flags and
+    # metadata.
+    class MyField(T.StructField):
+        pass
+
+    def wide(metadata=None):
+        return T.StructType(
+            [T.StructField(f"c{i}", T.LongType(), True, metadata) for i in range(64)]
+        )
+
+    a, b = T.StructField("a", T.LongType()), T.StructField("a", T.LongType())
+    assert a == b and not a != b
+    b.tag = 1
+    assert a != b
+    a.tag = 1
+    assert a == b
+    assert T.StructField("a", T.LongType(), 1) == T.StructField("a", T.LongType(), True)
+    assert T.StructField("a", T.LongType(), True, {"k": 1}) != T.StructField("a", T.LongType())
+    empty = T.StructField.__new__(T.StructField)
+    assert empty == T.StructField.__new__(T.StructField) and empty != a
+    mine = MyField("a", T.LongType())
+    assert mine == MyField("a", T.LongType()) and mine != T.StructField("a", T.LongType())
+    # Python calls the `__eq__` of the subclass first, which is false of a field of the base.
+    assert not T.StructField("a", T.LongType()) == mine
+    assert wide() == wide() and wide() != wide({"k": 1})
+    renamed = wide()
+    renamed.fields[63].name = "other"
+    assert renamed != wide() and wide() != renamed
 
 
 def test_types_of_the_abstract_types_are_pysparks():
