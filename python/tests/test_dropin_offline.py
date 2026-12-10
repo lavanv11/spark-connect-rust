@@ -20099,9 +20099,9 @@ def test_struct_fields_of_strs_that_utf8_cannot_encode_raise_their_encoding_erro
     # A StructField of a str of a lone surrogate, as its name or anywhere in its metadata, is made,
     # as PySpark's, whose `json()` escapes it and whose tree string writes it. The names and the
     # metadata of the plans of the drop-in's types are of UTF-8, so a plan of such metadata raises
-    # the UnicodeEncodeError of the str, where PySpark's sends the JSON that `json.dumps` escapes,
-    # and the simple string of such a name raises it, where PySpark's makes it (see
-    # dev/parity/known-differences.md). A plan of such a name raises it, as PySpark's.
+    # the UnicodeEncodeError of the str, where PySpark's sends the JSON that `json.dumps` escapes
+    # (see dev/parity/known-differences.md). The simple string of such a name is PySpark's, and a
+    # plan of such a name raises it, as PySpark's.
     message = "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"
     for make, json_text in (
         (lambda: _SF("a\ud800", _IT()), '{"metadata":{},"name":"a\\ud800","nullable":true,'),
@@ -20118,9 +20118,9 @@ def test_struct_fields_of_strs_that_utf8_cannot_encode_raise_their_encoding_erro
         with pytest.raises(UnicodeEncodeError) as error:
             pyspark.sql.functions.lit(None).cast(_StT([field]))._expr.to_plan(None)
         assert str(error.value) == message
-    with pytest.raises(UnicodeEncodeError) as error:
-        _SF("a\ud800", _IT()).simpleString()
-    assert str(error.value) == message
+    assert _SF("a\ud800", _IT()).simpleString() == "a\ud800:int"
+    assert _StT([_SF("a\ud800", _IT())]).simpleString() == "struct<a\ud800:int>"
+    assert _AT(_StT([_SF("a\ud800", _IT())])).simpleString() == "array<struct<a\ud800:int>>"
 
 
 def test_drop_metadata_and_create_row():
@@ -26852,6 +26852,31 @@ def test_schema_cache_returned_schema_and_lists_are_independent(mock_connect):
     assert df.schema.jsonValue() == expected_json
     assert df.columns == ["id"]
     assert df.dtypes == [("id", "bigint")]
+    assert service.calls == 1
+
+
+def test_schema_cache_reads_load_the_pickle_of_the_schema_as_pyspark(mock_connect, monkeypatch):
+    # As PySpark's `schema`, each read is `CPickleSerializer().loads(self._cached_schema_serialized)`
+    # of the class that PySpark's DataFrame module imported: new objects of the bytes that the
+    # DataFrame holds, also of bytes that a user set, whose singleton types are the module's, of
+    # one request. A patch of `pyspark.serializers` after the class was read is not the class of
+    # the reads, as PySpark's global of its import is not.
+    import pyspark.serializers
+
+    spark, service = mock_connect
+    df = spark.range(10)
+    first, second = df.schema, df.schema
+    assert first == second and first is not second and first.fields[0] is not second.fields[0]
+    assert first.fields[0].dataType is T.LongType()
+    other = T.StructType([T.StructField("x", T.StringType()), T.StructField("y", T.LongType())])
+    df._cached_schema_serialized = pickle.dumps(other)
+    assert df.schema == other and df.schema.fields[1].dataType is T.LongType()
+
+    class Failing:
+        pass
+
+    monkeypatch.setattr(pyspark.serializers, "CPickleSerializer", Failing)
+    assert df.schema == other
     assert service.calls == 1
 
 
