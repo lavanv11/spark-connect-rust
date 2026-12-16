@@ -17,6 +17,8 @@ import inspect
 import json
 import pickle
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -482,6 +484,88 @@ def test_schemas_reduce_as_pysparks_plain_objects_of_copyreg_at_each_call(monkey
     assert pickle.loads(pickle.dumps(wide)) == wide
 
 
+# The child of `test_reduces_wait_for_a_copyreg_that_another_thread_imports`: a thread imports
+# copyreg again, of a loader that waits once the module is in `sys.modules` and before its code
+# runs, and the main thread reduces a field meanwhile, so that it finds the module there without
+# its attributes.
+_COPYREG_IMPORT_SCRIPT = """
+import importlib
+import importlib.machinery
+import sys
+import threading
+import time
+
+from pyspark.sql import types as T
+
+
+class SlowLoader:
+    def __init__(self, loader, started):
+        self.loader, self.started = loader, started
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        self.started.set()
+        time.sleep(0.5)
+        self.loader.exec_module(module)
+
+
+class SlowFinder:
+    def __init__(self, started):
+        self.started = started
+
+    def find_spec(self, name, path=None, target=None):
+        if name != "copyreg":
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name)
+        spec.loader = SlowLoader(spec.loader, self.started)
+        return spec
+
+
+def reduce_while_copyreg_is_imported(obj):
+    started = threading.Event()
+    finder = SlowFinder(started)
+    sys.meta_path.insert(0, finder)
+    del sys.modules["copyreg"]
+    thread = threading.Thread(target=importlib.import_module, args=("copyreg",))
+    thread.start()
+    started.wait()
+    try:
+        assert not hasattr(sys.modules["copyreg"], "__newobj__")
+        reduced = obj.__reduce_ex__(2)
+    finally:
+        thread.join()
+        sys.meta_path.remove(finder)
+    assert reduced[0] is sys.modules["copyreg"].__newobj__, reduced
+
+
+class MyLong(T.LongType):
+    pass
+
+
+# The reduce of a Python subclass of a type reads the slot names of copyreg first, which it then
+# keeps in the class, and then `copyreg.__newobj__`; the reduce of a field reads only that.
+assert "__slotnames__" not in vars(MyLong)
+reduce_while_copyreg_is_imported(MyLong())
+assert "__slotnames__" in vars(MyLong)
+reduce_while_copyreg_is_imported(T.StructField("a", T.LongType()))
+print("ok")
+"""
+
+
+def test_reduces_wait_for_a_copyreg_that_another_thread_imports():
+    # A reduce reads copyreg of `sys.modules`, where an import puts the module before its code
+    # runs: of a module that another thread is still importing, it waits for that import, as
+    # CPython's `PyImport_GetModule` does, of no `AttributeError` of a partially initialized
+    # module, for the slot names of a class and for `__newobj__`. In a child interpreter, as the
+    # test imports copyreg again.
+    result = subprocess.run(
+        [sys.executable, "-c", _COPYREG_IMPORT_SCRIPT], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "ok", result.stderr
+
+
 # Of a parameter that is set: the type, the parameter and its value, official PySpark's repr and
 # JSON of the type after `setattr(t, name, value)`, and the constructor's type of the parameters.
 SET_PARAMETERS = [
@@ -755,6 +839,40 @@ def test_the_abstract_types_are_equal_of_their_classes_and_attributes_as_pyspark
     tagged.tag = other.tag = "x"
     assert tagged == other and tagged != T.AtomicType()
     assert hash(tagged) == hash(T.AtomicType())
+
+
+def test_fields_and_structs_are_equal_of_their_dicts_as_pysparks():
+    # As PySpark's `isinstance(other, self.__class__) and self.__dict__ == other.__dict__`: of the
+    # entries as the fields hold them now, of the attributes that a user set, of a field whose
+    # `__init__` never ran, of Python subclasses, which are equal to the fields of their classes
+    # only, in either order, and of a struct of many fields, of their names, types, flags and
+    # metadata.
+    class MyField(T.StructField):
+        pass
+
+    def wide(metadata=None):
+        return T.StructType(
+            [T.StructField(f"c{i}", T.LongType(), True, metadata) for i in range(64)]
+        )
+
+    a, b = T.StructField("a", T.LongType()), T.StructField("a", T.LongType())
+    assert a == b and not a != b
+    b.tag = 1
+    assert a != b
+    a.tag = 1
+    assert a == b
+    assert T.StructField("a", T.LongType(), 1) == T.StructField("a", T.LongType(), True)
+    assert T.StructField("a", T.LongType(), True, {"k": 1}) != T.StructField("a", T.LongType())
+    empty = T.StructField.__new__(T.StructField)
+    assert empty == T.StructField.__new__(T.StructField) and empty != a
+    mine = MyField("a", T.LongType())
+    assert mine == MyField("a", T.LongType()) and mine != T.StructField("a", T.LongType())
+    # Python calls the `__eq__` of the subclass first, which is false of a field of the base.
+    assert not T.StructField("a", T.LongType()) == mine
+    assert wide() == wide() and wide() != wide({"k": 1})
+    renamed = wide()
+    renamed.fields[63].name = "other"
+    assert renamed != wide() and wide() != renamed
 
 
 def test_types_of_the_abstract_types_are_pysparks():
@@ -1596,6 +1714,76 @@ def test_casts_show_the_simple_strings_of_their_type_objects_as_pysparks():
                 request()
             assert e.value.getMessageParameters() == {"feature": "module()"}
         assert service.analyze_requests == [] and service.execute_requests == []
+
+
+def test_struct_lookups_by_name_and_simple_strings_read_the_fields_as_pysparks(monkeypatch):
+    # As PySpark's `for field in self: if field.name == key: return field` of `st[name]`: of the
+    # name that each field holds now, of the property of a subclass or of a patch of the class, of
+    # an element that is not a field, of a subclass's `__iter__`, and of the AttributeError of a
+    # field of no name. And of PySpark's `"struct<%s>" % ",".join(f.simpleString() for f in
+    # self)` and `"%s:%s" % (self.name, self.dataType.simpleString())`, of the `TypeError` of
+    # `join` of a text that is not a str, after every element gave its own.
+    from types import SimpleNamespace
+
+    from pyspark.errors import PySparkKeyError
+
+    fields = [T.StructField(f"c{i}", T.LongType()) for i in range(8)]
+    st = T.StructType(fields)
+    assert st["c5"] is fields[5]
+    fields[5].name = "renamed"
+    assert st["renamed"] is fields[5]
+    with pytest.raises(PySparkKeyError):
+        st["c5"]
+
+    class Named(T.StructField):
+        @property
+        def name(self):
+            return "p" + vars(self)["name"]
+
+        @name.setter
+        def name(self, value):
+            vars(self)["name"] = value
+
+    fields.append(Named("x", T.LongType()))
+    fields.append(SimpleNamespace(name="other"))
+    assert st["px"] is fields[8] and st["other"] is fields[9]
+    monkeypatch.setattr(T.StructField, "name", property(lambda self: "patched"), raising=False)
+    assert st["patched"] is fields[0]
+    monkeypatch.undo()
+    del vars(fields[2])["name"]
+    assert st["c1"] is fields[1]
+    with pytest.raises(AttributeError, match="'StructField' object has no attribute 'name'"):
+        st["c3"]
+
+    class Reversed(T.StructType):
+        def __iter__(self):
+            return iter(self.fields[::-1])
+
+    both = Reversed([T.StructField("a", T.LongType()), T.StructField("a", T.StringType())])
+    assert both["a"].dataType == T.StringType()
+    assert both.simpleString() == "struct<a:string,a:bigint>"
+
+    class Shown(str):
+        def __str__(self):
+            return "shown"
+
+    class Odd(T.StructField):
+        def simpleString(self):
+            return 5
+
+    nested = T.StructType([
+        T.StructField(Shown("a"), T.LongType()),
+        T.StructField("b", T.ArrayType(T.MapType(
+            T.StringType("UTF8_LCASE"), T.StructType([T.StructField("c", T.DecimalType(10, 2))])
+        ))),
+    ])
+    assert nested["a"].name == "a"
+    assert nested.simpleString() == (
+        "struct<shown:bigint,b:array<map<string collate UTF8_LCASE,struct<c:decimal(10,2)>>>>"
+    )
+    odd = T.StructType([T.StructField("a", T.LongType()), Odd("b", T.LongType())])
+    with pytest.raises(TypeError, match=r"^sequence item 1: expected str instance, int found$"):
+        odd.simpleString()
 
 
 def test_python_subclasses_of_the_abstract_types_are_made_as_pysparks():

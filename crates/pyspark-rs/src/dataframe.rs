@@ -4051,15 +4051,15 @@ impl PyDataFrame {
     fn collect(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
         let this = Frame::of(slf)?;
         // Release the GIL across the blocking RPC so other Python threads run.
-        let (rows, schema) =
+        let (batches, schema) =
             interruptible_of(py, &this.dataframe.spark_session(), &[this.parts()], || {
                 this.dataframe
-                    .collect_with_schema_checked(check_schema_at_receipt)
+                    .collect_row_batches_with_schema_checked(check_schema_at_receipt)
                     .map_err(Box::new)
             })?;
         // As PySpark's `_to_table`, which sets `_execution_info` before the rows are converted.
         this.publish_execution(py)?;
-        rows_to_py(py, &this.dataframe, rows, schema.as_ref())
+        row_batches_to_py(py, &this.dataframe, batches, schema.as_ref())
     }
 
     // Return an iterator over rows without materializing the entire result in memory.
@@ -4369,14 +4369,14 @@ impl PyDataFrame {
     ) -> PyResult<Vec<Py<PyAny>>> {
         let this = Frame::of(slf)?;
         let num = proto_int(num, "spark.connect.Limit.limit")?;
-        let (rows, schema) =
+        let (batches, schema) =
             interruptible_of(py, &this.dataframe.spark_session(), &[this.parts()], || {
                 this.dataframe
                     .limit(num)
-                    .collect_with_schema_checked(check_schema_at_receipt)
+                    .collect_row_batches_with_schema_checked(check_schema_at_receipt)
                     .map_err(Box::new)
             })?;
-        rows_to_py(py, &this.dataframe, rows, schema.as_ref())
+        row_batches_to_py(py, &this.dataframe, batches, schema.as_ref())
     }
 
     // Column names (a property, mirroring `DataFrame.columns`). A schema that is an object, of
@@ -4401,14 +4401,14 @@ impl PyDataFrame {
     ) -> PyResult<Vec<Py<PyAny>>> {
         let this = Frame::of(slf)?;
         let num = proto_int(num, "spark.connect.Tail.limit")?;
-        let (rows, schema) =
+        let (batches, schema) =
             interruptible_of(py, &this.dataframe.spark_session(), &[this.parts()], || {
                 this.dataframe
                     .tail(num)
-                    .collect_with_schema_checked(check_schema_at_receipt)
+                    .collect_row_batches_with_schema_checked(check_schema_at_receipt)
                     .map_err(Box::new)
             })?;
-        rows_to_py(py, &this.dataframe, rows, schema.as_ref())
+        row_batches_to_py(py, &this.dataframe, batches, schema.as_ref())
     }
 
     // Sample a fraction of rows, as PySpark's `DataFrame.sample(withReplacement=None,
@@ -6362,10 +6362,20 @@ fn converted_plan<T>(
 pub(crate) fn unbuildable_str_error(
     text: &Bound<'_, PyAny>,
 ) -> PyResult<Option<spark_connect_core::error::SparkError>> {
+    Ok(sent_str(text)?.err())
+}
+
+/// The text of `text` that a protobuf string field sends, as [`crate::options::str_argument`]
+/// converts it, or else the error that PySpark's plan raises when it sends it (see
+/// [`unbuildable_str_error`]), of one conversion of `text`: a check of the value that converted
+/// it and then a conversion of the text would copy each str twice.
+pub(crate) fn sent_str(
+    text: &Bound<'_, PyAny>,
+) -> PyResult<Result<String, spark_connect_core::error::SparkError>> {
     use pyo3::types::PyBytes;
     use spark_connect_core::error::SparkError;
     let err = match crate::options::str_argument(text) {
-        Ok(_) => return Ok(None),
+        Ok(sent) => return Ok(Ok(sent)),
         Err(err) => err,
     };
     let py = text.py();
@@ -6373,13 +6383,13 @@ pub(crate) fn unbuildable_str_error(
         // The UTF-32 bytes of the str, which keep the surrogates, as `unencodable_str` takes them.
         let utf32le = text.call_method1("encode", ("utf-32-le", "surrogatepass"))?;
         let utf32le = utf32le.cast::<PyBytes>()?;
-        return Ok(Some(SparkError::unencodable_str(utf32le.as_bytes())));
+        return Ok(Err(SparkError::unencodable_str(utf32le.as_bytes())));
     }
     if err.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py) {
         let bytes = text.cast::<PyBytes>()?;
-        return Ok(Some(SparkError::invalid_utf8(0, bytes.as_bytes())));
+        return Ok(Err(SparkError::invalid_utf8(0, bytes.as_bytes())));
     }
-    Ok(Some(unbuildable_error(py, err)?))
+    Ok(Err(unbuildable_error(py, err)?))
 }
 
 /// The `eager` flag of a checkpoint, which PySpark passes to the constructor of its command: true
@@ -6475,41 +6485,106 @@ pub(crate) fn python_random_seed(py: Python<'_>) -> PyResult<i64> {
         .extract()
 }
 
-/// The collected `rows` of a result of `schema`, with configured binary values and
-/// user-defined values materialized before constructing the tuples returned to Python.
-/// Reads the binary setting after execution, including with only an Arrow schema.
+/// The conversion of the collected rows of a result of `schema` to Python rows, with configured
+/// binary values and user-defined values materialized before constructing the tuples returned to
+/// Python. It reads the binary setting after execution, including with only an Arrow schema, and
+/// every row that it converts shares the field names of the first, as one Python list.
+struct RowConverter {
+    binary_as_bytes: bool,
+    converters: Option<FieldConverters>,
+    nested_fields: NestedFieldNames,
+    fields: Option<Py<PyList>>,
+}
+
+impl RowConverter {
+    fn new(
+        py: Python<'_>,
+        dataframe: &DataFrame,
+        schema: Option<&spark_connect::types::DataType>,
+    ) -> PyResult<Self> {
+        check_schema_conversion(py, schema)?;
+        check_arrow_schema(py, schema)?;
+        let binary_as_bytes = read_binary_as_bytes(py, dataframe)?;
+        check_collectable(py, schema)?;
+        let converters = udt_field_converters(py, schema)?;
+        let mut nested_fields = NestedFieldNames::default();
+        if let Some(schema) = schema {
+            nested_fields.note_schema(schema);
+        }
+        Ok(RowConverter {
+            binary_as_bytes,
+            converters,
+            nested_fields,
+            fields: None,
+        })
+    }
+
+    /// The Python row of `values`, of the field names `names`: the names of the first row are
+    /// the list that every row of the result shares.
+    fn convert(
+        &mut self,
+        py: Python<'_>,
+        names: &[String],
+        values: &[spark_connect::row::Value],
+    ) -> PyResult<Py<PyAny>> {
+        if self.fields.is_none() {
+            self.fields = Some(PyList::new(py, names)?.unbind());
+        }
+        let fields = self.fields.as_ref().expect("set above").bind(py);
+        crate::row::row_values_to_py(
+            py,
+            fields,
+            values,
+            self.converters.as_ref(),
+            self.binary_as_bytes,
+            &mut self.nested_fields,
+        )
+    }
+}
+
+/// The collected `rows` of a result of `schema` as Python rows (see [`RowConverter`]), each native
+/// row dropped once it is converted.
 fn rows_to_py(
     py: Python<'_>,
     dataframe: &DataFrame,
     rows: Vec<spark_connect::row::Row>,
     schema: Option<&spark_connect::types::DataType>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    check_schema_conversion(py, schema)?;
-    check_arrow_schema(py, schema)?;
-    let binary_as_bytes = read_binary_as_bytes(py, dataframe)?;
-    check_collectable(py, schema)?;
-    let converters = udt_field_converters(py, schema)?;
-    let Some(first) = rows.first() else {
-        return Ok(Vec::new());
-    };
-    let fields = PyList::new(py, first.fields())?;
-    let mut nested_fields = NestedFieldNames::default();
-    if let Some(schema) = schema {
-        nested_fields.note_schema(schema);
-    }
-    // Drop each native payload after conversion instead of retaining two full results.
+    let mut converter = RowConverter::new(py, dataframe, schema)?;
     rows.into_iter()
-        .map(|row| {
-            crate::row::row_values_to_py(
-                py,
-                &fields,
-                row.values(),
-                converters.as_ref(),
-                binary_as_bytes,
-                &mut nested_fields,
-            )
-        })
+        .map(|row| converter.convert(py, row.fields(), row.values()))
         .collect()
+}
+
+/// The rows of the record batches `batches` of a result of `schema` as Python rows (see
+/// [`RowConverter`]), as [`rows_to_py`] converts the rows of the same result: each row is read
+/// from its batch into one buffer of values, and each batch is dropped once its rows are
+/// converted, so no native row of the result is made, and the Arrow data of the converted
+/// batches is freed as the Python rows are made. The error of a value that cannot be read is
+/// that of its request, as it is where the rows are decoded as the result arrives.
+fn row_batches_to_py(
+    py: Python<'_>,
+    dataframe: &DataFrame,
+    batches: Vec<spark_connect::dataframe::RowBatch>,
+    schema: Option<&spark_connect::types::DataType>,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let mut converter = RowConverter::new(py, dataframe, schema)?;
+    let session = dataframe.spark_session();
+    let mut out = Vec::with_capacity(batches.iter().map(|batch| batch.len()).sum());
+    for batch in batches {
+        let mut rows = batch.rows();
+        loop {
+            let values = match rows.next_values() {
+                Ok(Some(values)) => values,
+                Ok(None) => break,
+                Err(error) => {
+                    return crate::errors::of_request_session(&session, || Err(error).to_pyerr())
+                }
+            };
+            out.push(converter.convert(py, batch.names(), values)?);
+        }
+    }
+    Ok(out)
 }
 
 /// Python wrapper for LocalRowIterator yielding Row objects lazily: the rows that the generator

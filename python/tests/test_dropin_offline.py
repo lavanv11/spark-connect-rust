@@ -169,6 +169,21 @@ def test_create_dataframe_integer_tuples_offline():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_create_dataframe_direct_columns_offline():
+    # Isolate the mock fixture's active session from the rest of the offline suite.
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    for dependency in ("grpc", "pandas", "pyarrow"):
+        pytest.importorskip(dependency)
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).with_name("direct_column_cases.py"))],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 # --------------------------------------------------------------------------- types
 
 ATOMIC = [
@@ -10470,6 +10485,58 @@ def test_collected_payloads_survive_native_row_release(mock_connect, method, siz
         assert pickle.loads(pickle.dumps(row)) == row
 
 
+@pytest.mark.parametrize("method", ["collect", "head_n", "take", "tail"])
+def test_collected_rows_are_read_from_their_arrow_batches_as_pyspark(mock_connect, method):
+    import pyarrow as pa
+    from _mock_connect_server import data_type_proto
+
+    # The rows of a result of several responses, each of several Arrow record batches (and one
+    # without rows), are read from the Arrow data batch by batch: they keep their values, nested
+    # ones too, and every row of the result shares one list of top-level names, as PySpark's rows
+    # of one collection do.
+    ids = [None if i % 4 == 1 else i * 1000003 for i in range(5)]
+    maps = [None if i == 3 else {f"k{j}": i + j for j in range(i)} for i in range(5)]
+    lists = [[i, None, -i] for i in range(5)]
+    children = [None if i == 2 else {"a": i, "b": str(i) * 3} for i in range(5)]
+    table = pa.table({
+        "id": pa.array(ids, pa.int64()),
+        "m": pa.array([None if m is None else list(m.items()) for m in maps],
+                      pa.map_(pa.string(), pa.int64())),
+        "l": pa.array(lists, pa.list_(pa.int64())),
+        "child": pa.array(children, pa.struct([("a", pa.int64()), ("b", pa.string())])),
+    })
+    schema = T.StructType([
+        T.StructField("id", T.LongType()),
+        T.StructField("m", T.MapType(T.StringType(), T.LongType())),
+        T.StructField("l", T.ArrayType(T.LongType())),
+        T.StructField("child", T.StructType([
+            T.StructField("a", T.LongType()), T.StructField("b", T.StringType())])),
+    ])
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table.slice(0, 0))
+        writer.write_table(table, max_chunksize=2)
+    payload = message_field(7, data_type_proto(schema.jsonValue())) + message_field(
+        2, varint_field(1, len(ids)) + message_field(2, sink.getvalue().to_pybytes()))
+    spark, service = mock_connect
+    service.execute_payloads = [payload, payload]
+    frame = spark.range(10)
+    if method == "collect":
+        rows = frame.collect()
+    elif method == "head_n":
+        rows = frame.head(10)
+    else:
+        rows = getattr(frame, method)(10)
+    assert len(rows) == 2 * len(ids)
+    for i, row in enumerate(rows):
+        n = i % len(ids)
+        assert type(row) is Row
+        assert row.__fields__ is rows[0].__fields__ == ["id", "m", "l", "child"]
+        assert row.id == ids[n] and row.m == maps[n] and row.l == lists[n]
+        assert row.child == (None if children[n] is None else Row(a=n, b=str(n) * 3))
+        assert pickle.loads(pickle.dumps(row)) == row
+
+
 @pytest.mark.parametrize("method", ["collect", "iterator", "prefetch"])
 def test_collected_rows_preserve_public_tuple_behavior(mock_connect, method):
     import pyarrow as pa
@@ -12470,6 +12537,31 @@ def test_dataframe_values_that_protobuf_refuses_fail_when_the_plan_is_built_as_p
     condition = relation.join.join_condition.unresolved_function
     assert condition.function_name == "and"
     assert condition.arguments[1].literal.string == "x"
+
+
+def test_many_names_of_to_df_and_with_columns_renamed_are_sent_as_given_as_pyspark(mock_connect):
+    # As PySpark's ToDF and WithColumnsRenamed plans, which set each name, in its order, in the
+    # string fields of the plan when it is built: any text, and bytes of UTF-8 in a rename; the
+    # first name that UTF-8 cannot encode fails the requests of the DataFrame, which are not sent.
+    from pyspark.sql.connect.proto import Relation
+
+    spark, service = mock_connect
+    df = spark.range(1)
+    names = [f"c{i}" for i in range(300)] + ["é", "名前", "\U0001f600", ""]
+    relation = Relation.FromString(df.toDF(*names)._relation_bytes())
+    assert list(relation.to_df.column_names) == names
+    renames = {f"c{i}": f"r{i}" for i in range(300)}
+    renames.update({"é": "名前", b"x": b"\xc3\xa9", "\U0001f600": ""})
+    relation = Relation.FromString(df.withColumnsRenamed(renames)._relation_bytes())
+    sent = [(r.col_name, r.new_col_name) for r in relation.with_columns_renamed.renames]
+    text = [(k.decode() if isinstance(k, bytes) else k, v.decode() if isinstance(v, bytes) else v)
+            for k, v in renames.items()]
+    assert sent == text
+    for plan in (df.toDF(*names, "a\ud800", "b\ud801"),
+                 df.withColumnsRenamed({**renames, "a\ud800": "z", "y": "b\ud801"})):
+        with pytest.raises(UnicodeEncodeError, match=r"character '\\ud800' in position 1"):
+            plan.collect()
+    assert service.execute_requests == []
 
 
 def test_dataframe_arguments_raise_the_errors_of_pyspark_in_its_order(mock_connect):
@@ -20099,9 +20191,9 @@ def test_struct_fields_of_strs_that_utf8_cannot_encode_raise_their_encoding_erro
     # A StructField of a str of a lone surrogate, as its name or anywhere in its metadata, is made,
     # as PySpark's, whose `json()` escapes it and whose tree string writes it. The names and the
     # metadata of the plans of the drop-in's types are of UTF-8, so a plan of such metadata raises
-    # the UnicodeEncodeError of the str, where PySpark's sends the JSON that `json.dumps` escapes,
-    # and the simple string of such a name raises it, where PySpark's makes it (see
-    # dev/parity/known-differences.md). A plan of such a name raises it, as PySpark's.
+    # the UnicodeEncodeError of the str, where PySpark's sends the JSON that `json.dumps` escapes
+    # (see dev/parity/known-differences.md). The simple string of such a name is PySpark's, and a
+    # plan of such a name raises it, as PySpark's.
     message = "'utf-8' codec can't encode character '\\ud800' in position 1: surrogates not allowed"
     for make, json_text in (
         (lambda: _SF("a\ud800", _IT()), '{"metadata":{},"name":"a\\ud800","nullable":true,'),
@@ -20118,9 +20210,9 @@ def test_struct_fields_of_strs_that_utf8_cannot_encode_raise_their_encoding_erro
         with pytest.raises(UnicodeEncodeError) as error:
             pyspark.sql.functions.lit(None).cast(_StT([field]))._expr.to_plan(None)
         assert str(error.value) == message
-    with pytest.raises(UnicodeEncodeError) as error:
-        _SF("a\ud800", _IT()).simpleString()
-    assert str(error.value) == message
+    assert _SF("a\ud800", _IT()).simpleString() == "a\ud800:int"
+    assert _StT([_SF("a\ud800", _IT())]).simpleString() == "struct<a\ud800:int>"
+    assert _AT(_StT([_SF("a\ud800", _IT())])).simpleString() == "array<struct<a\ud800:int>>"
 
 
 def test_drop_metadata_and_create_row():
@@ -29566,6 +29658,73 @@ def test_local_rows_of_an_inferred_schema_are_serialized_by_its_udt_objects_as_p
     table, _ = _local_rows_relation_of(
         service, spark.createDataFrame([({"x": V(1, 2)},), ({"x": V(2, 10)},)]))
     assert table.to_pylist() == [{"_1": {"x": 2}}, {"_1": {"x": 4}}]
+
+
+class _CountedPointUDT(_DayPointUDT):
+    """A UserDefinedType that counts the reads of its description, `jsonValue()`."""
+
+    descriptions = 0
+
+    def jsonValue(self):
+        type(self).descriptions += 1
+        return super().jsonValue()
+
+    def serialize(self, obj):
+        return [obj.x, obj.y]
+
+
+class _CountedPoint:
+    __UDT__ = _CountedPointUDT()
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+
+def test_inference_describes_a_user_defined_type_once_for_all_rows_as_pyspark(mock_connect):
+    # As PySpark's `_infer_type`, whose type of a value of a user-defined type is the `__UDT__`
+    # object of its class, and `_merge_type`, which keeps the first: the type of a column of such
+    # values is described as many times for 1,000 rows as for two, not at each row. It is the
+    # type that an explicit schema of that UDT gives, of the same data.
+    spark, service = mock_connect
+
+    def sent(rows, schema):
+        _CountedPointUDT.descriptions = 0
+        df = spark.createDataFrame(rows, schema)
+        described = _CountedPointUDT.descriptions
+        return _local_rows_relation_of(service, df), described
+
+    def rows(n):
+        return [(i, _CountedPoint(float(i), 2.0)) for i in range(n)]
+
+    (few_table, _), few = sent(rows(2), ["id", "p"])
+    (table, schema), described = sent(rows(1000), ["id", "p"])
+    assert described == few
+    assert schema["fields"][1]["type"] == _CountedPoint.__UDT__.jsonValue()
+    assert table.column("p").to_pylist()[:2] == few_table.column("p").to_pylist()
+    assert table.column("p").to_pylist()[999] == [999.0, 2.0]
+    explicit = T.StructType([
+        T.StructField("id", T.LongType()), T.StructField("p", _CountedPointUDT()),
+    ])
+    (explicit_table, explicit_schema), _ = sent(rows(1000), explicit)
+    assert (table, schema) == (explicit_table, explicit_schema)
+
+    # Values of two classes, each with a `__UDT__` object of its own of one UDT class, as a
+    # dense and a sparse vector have, merge to one column, also in lists.
+    class _OtherPoint(_CountedPoint):
+        __UDT__ = _CountedPointUDT()
+
+    mixed = [(i, (_CountedPoint if i % 2 else _OtherPoint)(float(i), 1.0)) for i in range(10)]
+    (mixed_table, mixed_schema), _ = sent(mixed, ["id", "p"])
+    assert mixed_schema == schema
+    assert mixed_table.column("p").to_pylist() == [[float(i), 1.0] for i in range(10)]
+
+    def listed(n):
+        return [(i, [_CountedPoint(float(i), 0.0), _OtherPoint(1.0, float(i))]) for i in range(n)]
+
+    (_, _), few_listed = sent(listed(2), ["id", "ps"])
+    (listed_table, _), described = sent(listed(50), ["id", "ps"])
+    assert described == few_listed
+    assert listed_table.column("ps").to_pylist()[49] == [[49.0, 0.0], [1.0, 49.0]]
 
 
 class _CallsTupleLen(tuple):
@@ -44980,6 +45139,30 @@ def test_the_catalog_of_a_session_is_one_object_as_pyspark(mock_connect):
     del session
     gc.collect()
     assert freed() is None
+
+
+def test_the_registrations_and_profile_of_a_session_are_of_its_classes_at_each_read_as_pyspark(
+        mock_connect):
+    # As PySpark Connect's `udf`, `udtf`, `tvf`, `dataSource` and `profile`, properties that import
+    # the class of the object and make one of the session at each read: every read gives a new
+    # object of PySpark Connect's class, of the session, also after the first read.
+    from pyspark.sql.connect.datasource import DataSourceRegistration
+    from pyspark.sql.connect.tvf import TableValuedFunction
+    from pyspark.sql.connect.udf import UDFRegistration
+    from pyspark.sql.connect.udtf import UDTFRegistration
+    from pyspark.sql.profiler import Profile
+
+    spark, _ = mock_connect
+    for _ in range(3):
+        assert type(spark.udf) is UDFRegistration and spark.udf.sparkSession is spark
+        assert type(spark.udtf) is UDTFRegistration and spark.udtf.sparkSession is spark
+        assert type(spark.tvf) is TableValuedFunction and spark.tvf._sparkSession is spark
+        registration = spark.dataSource
+        assert type(registration) is DataSourceRegistration
+        assert registration.sparkSession is spark
+        profile = spark.profile
+        assert type(profile) is Profile
+        assert profile.profiler_collector is spark._profiler_collector
 
 
 def test_catalog_creates_tables_eagerly_as_pyspark(mock_connect):
